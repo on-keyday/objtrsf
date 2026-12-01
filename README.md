@@ -39,3 +39,7 @@ unauthenticated by design — it gives confidentiality against a passive
 eavesdropper, but resisting an active MITM requires the application layer to bind
 an authenticator (e.g. a PSK) to the exported handshake transcript. Don't use
 this for anything security-sensitive.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE). Copyright (c) 2026 on-keyday.
