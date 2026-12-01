@@ -1,9 +1,9 @@
 package transport
 
 import (
-	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 
 	"github.com/on-keyday/objtrsf/objproto"
 )
@@ -29,18 +29,23 @@ import (
 // that ceiling is the operator's call, not this library's.
 const udpReadBufferBytes = 4 << 20
 
-func UDPEndpoint(logger *slog.Logger, port uint16, mode objproto.EndpointMode) (objproto.Endpoint, error) {
+// UDPEndpoint binds a UDP socket at bind and serves an endpoint over it.
+//
+// bind is the local address, as net.ListenUDP takes it: a specific address
+// receives only what is sent to that address, while an unspecified one —
+// 0.0.0.0, ::, or the zero netip.Addr — takes every interface and both address
+// families (Go binds [::] dual-stack for any of the three). Port 0 lets the OS
+// choose, which is what an endpoint that only dials wants: netip.AddrPort{}.
+func UDPEndpoint(logger *slog.Logger, bind netip.AddrPort, mode objproto.EndpointMode) (objproto.Endpoint, error) {
 	sess := objproto.NewEndpoint(logger, mode)
-	return UDPEndpointEx(sess, logger, port, sess.GetSenderChannel())
+	return UDPEndpointEx(sess, logger, bind, sess.GetSenderChannel())
 }
 
-func UDPEndpointEx(sess objproto.RawEndpoint, logger *slog.Logger, port uint16, sendTo <-chan *objproto.PacketData) (objproto.Endpoint, error) {
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{
-		IP:   net.IPv6unspecified,
-		Port: int(port),
-	})
+// UDPEndpointEx attaches a UDP socket bound at bind (see UDPEndpoint) to sess.
+func UDPEndpointEx(sess objproto.RawEndpoint, logger *slog.Logger, bind netip.AddrPort, sendTo <-chan *objproto.PacketData) (objproto.Endpoint, error) {
+	udpConn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(bind))
 	if err != nil {
-		logger.Error("failed to listen on udp", slog.String("port", fmt.Sprintf("%d", port)), slog.String("error", err.Error()))
+		logger.Error("failed to listen on udp", slog.String("bind", bind.String()), slog.String("error", err.Error()))
 		return nil, err
 	}
 	if err := tunePMTUDProbe(udpConn); err != nil {

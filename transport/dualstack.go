@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 
 	"github.com/on-keyday/objtrsf/objproto"
 )
@@ -12,7 +13,7 @@ import (
 // and wires up the appropriate transport (ws/wss/udp) for a Client-mode
 // objproto Endpoint. Currently caller-zero in this repo; preserved as
 // template alongside UDPWebsocketDualStackEndpoint for future use.
-func ClientEndpoint(logger *slog.Logger, addr string, udpPort uint16) (objproto.ConnectionID, objproto.Endpoint, error) {
+func ClientEndpoint(logger *slog.Logger, addr string, udpBind netip.AddrPort) (objproto.ConnectionID, objproto.Endpoint, error) {
 	cid, err := objproto.ParseConnectionID(addr, objproto.ParseOption_AllowRandomID|objproto.ParseOption_ResolveAddr)
 	if err != nil {
 		return objproto.ConnectionID{}, nil, err
@@ -28,7 +29,7 @@ func ClientEndpoint(logger *slog.Logger, addr string, udpPort uint16) (objproto.
 			return objproto.ConnectionID{}, nil, err
 		}
 	case "udp":
-		_, err = UDPEndpointEx(sess, logger, udpPort, sess.GetSenderChannel())
+		_, err = UDPEndpointEx(sess, logger, udpBind, sess.GetSenderChannel())
 		if err != nil {
 			return objproto.ConnectionID{}, nil, err
 		}
@@ -45,7 +46,7 @@ func ClientEndpoint(logger *slog.Logger, addr string, udpPort uint16) (objproto.
 // must be non-nil for Server / Mutual; nil for Client.
 type UDPWebsocketDualStackConfig struct {
 	Logger  *slog.Logger
-	UDPPort uint16
+	UDPBind netip.AddrPort  // the UDP leg's local address, as UDPEndpoint takes it
 	Mux     *http.ServeMux  // required when WS.Mode is Server or Mutual; nil for Client
 	WS      WebSocketConfig // Mode / Path / TLS / Logger drive the WS leg
 }
@@ -56,7 +57,7 @@ type UDPWebsocketDualStack struct {
 
 func UDPWebsocketDualStackEndpoint(cfg UDPWebsocketDualStackConfig) (UDPWebsocketDualStack, error) {
 	ep, err := MultiLegEndpoint(cfg.Logger, cfg.WS.Mode,
-		UDPLeg(cfg.Logger, cfg.UDPPort),
+		UDPLeg(cfg.Logger, cfg.UDPBind),
 		WebSocketLeg(cfg.Mux, cfg.WS))
 	if err != nil {
 		return UDPWebsocketDualStack{}, err

@@ -446,7 +446,7 @@ func proxyPair(tb testing.TB) (trsf.Transport, trsf.Transport) {
 
 func udpEndpoint(tb testing.TB, port uint16, log *slog.Logger) objproto.Endpoint {
 	tb.Helper()
-	ep, err := transport.UDPEndpoint(log, port, objproto.EndpointModeMutual)
+	ep, err := transport.UDPEndpoint(log, netip.AddrPortFrom(netip.Addr{}, port), objproto.EndpointModeMutual)
 	if err != nil {
 		tb.Fatalf("udp endpoint on port %d: %v", port, err)
 	}

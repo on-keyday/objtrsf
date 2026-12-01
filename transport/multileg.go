@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 
 	"github.com/on-keyday/objtrsf/objproto"
 )
@@ -17,12 +18,12 @@ type Leg struct {
 	start      func(rawSess objproto.RawEndpoint, sendTo <-chan *objproto.PacketData) error
 }
 
-// UDPLeg listens on port (0 = OS-assigned), as UDPEndpoint does.
-func UDPLeg(logger *slog.Logger, port uint16) Leg {
+// UDPLeg binds bind, as UDPEndpoint does.
+func UDPLeg(logger *slog.Logger, bind netip.AddrPort) Leg {
 	return Leg{
 		transports: []string{"udp"},
 		start: func(rawSess objproto.RawEndpoint, sendTo <-chan *objproto.PacketData) error {
-			_, err := UDPEndpointEx(rawSess, logger, port, sendTo)
+			_, err := UDPEndpointEx(rawSess, logger, bind, sendTo)
 			return err
 		},
 	}
