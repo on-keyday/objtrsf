@@ -2,7 +2,13 @@
 
 package exec
 
-import "io"
+import (
+	"bytes"
+	"io"
+	"strconv"
+	"strings"
+	"sync"
+)
 
 // ScreenModeReset restores terminal-emulator-level state that the runner-side
 // agent (or its ConPTY) may have left enabled, which term.Restore does NOT
@@ -64,11 +70,14 @@ import "io"
 // region back to the full window it addresses the same cells as off, which is
 // what the reset is for.
 //
-// The charsets, the cursor style and the colours are here because the harness
-// server's mode tracker re-emits them on every attach (since the session may
-// have set them long before the ring it replays): an attach puts the session's
-// values on the operator's terminal, and only this takes them off again. A
-// shell left in SO draws its prompt in line-drawing glyphs.
+// The charsets are here because the harness server's mode tracker re-emits
+// them on every attach (the session may have set them long before the ring it
+// replays): an attach puts the session's values on the operator's terminal,
+// and only this takes them off again. A shell left in SO draws its prompt in
+// line-drawing glyphs. The colours and the cursor style the tracker re-emits
+// too are NOT here: the operator may have set their own (base16-shell, pywal),
+// and an unconditional OSC 104 would take that away on every detach.
+// ResetWatcher resets them only when the session's output carried them.
 const ScreenModeReset = "" +
 	"\x1b[?9001l" + // Win32 Input Mode off
 	"\x1b[>4;0m" + // modifyOtherKeys off
@@ -88,11 +97,6 @@ const ScreenModeReset = "" +
 	"\x1b(B" + // G0 back to ASCII
 	"\x1b)B" + // G1 back to ASCII
 	"\x0f" + // SI: G0 invoked (a session left in SO draws line-drawing glyphs)
-	"\x1b[0 q" + // DECSCUSR: the terminal's own cursor style
-	"\x1b]104\a" + // the whole palette back to the terminal's
-	"\x1b]110\a" + // foreground colour
-	"\x1b]111\a" + // background colour
-	"\x1b]112\a" + // cursor colour
 	"\x1b[0m" // SGR reset
 
 // InputModeReset stops the local terminal from SENDING things, and is written
@@ -154,6 +158,94 @@ const InputModeReset = "" +
 	"\x1b[?2004l" + // bracketed paste
 	"\x1b[?2031l" + // colour-scheme change notifications
 	"\x1b[<99u" // kitty keyboard protocol: pop every pushed entry (flags back to 0)
+
+// ResetWatcher is the writer a client relays a session's output through. It
+// passes every byte on unchanged and remembers which operator-customisable
+// state went by — a palette entry (OSC 4), a dynamic colour (OSC 10/11/12), a
+// cursor style (DECSCUSR) — so that the reset on the way out takes off what the
+// session put on and leaves the operator's own settings alone. Sequences split
+// across writes are seen. Safe for the output copy and the caller of Reset to
+// run on different goroutines.
+type ResetWatcher struct {
+	w           io.Writer
+	mu          sync.Mutex
+	tail        []byte
+	palette     bool
+	dynamic     [3]bool // OSC 10, 11, 12
+	cursorStyle bool
+}
+
+// NewResetWatcher wraps w.
+func NewResetWatcher(w io.Writer) *ResetWatcher { return &ResetWatcher{w: w} }
+
+func (r *ResetWatcher) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	buf := append(r.tail, p...)
+	if bytes.Contains(buf, []byte("\x1b]4;")) {
+		r.palette = true
+	}
+	for i := range r.dynamic {
+		if bytes.Contains(buf, []byte("\x1b]1"+strconv.Itoa(i)+";")) {
+			r.dynamic[i] = true
+		}
+	}
+	if hasDECSCUSR(buf) {
+		r.cursorStyle = true
+	}
+	// Long enough to hold the head of any sequence looked for above.
+	if keep := 16; len(buf) > keep {
+		buf = buf[len(buf)-keep:]
+	}
+	r.tail = append(r.tail[:0], buf...)
+	r.mu.Unlock()
+	return r.w.Write(p)
+}
+
+// hasDECSCUSR reports whether b holds CSI Ps SP q.
+func hasDECSCUSR(b []byte) bool {
+	for i := 0; i+1 < len(b); i++ {
+		if b[i] != ' ' || b[i+1] != 'q' {
+			continue
+		}
+		j := i
+		for j > 0 && b[j-1] >= '0' && b[j-1] <= '9' {
+			j--
+		}
+		if j >= 2 && b[j-2] == 0x1b && b[j-1] == '[' {
+			return true
+		}
+	}
+	return false
+}
+
+// Reset is the part of the reset this watcher's output calls for.
+func (r *ResetWatcher) Reset() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var s strings.Builder
+	if r.cursorStyle {
+		s.WriteString("\x1b[0 q") // DECSCUSR: the terminal's own cursor style
+	}
+	if r.palette {
+		s.WriteString("\x1b]104\a") // the palette back to the terminal's
+	}
+	for i, set := range r.dynamic {
+		if set {
+			s.WriteString("\x1b]11" + strconv.Itoa(i) + "\a") // OSC 110/111/112
+		}
+	}
+	return s.String()
+}
+
+// WriteTerminalResetAfter is WriteTerminalReset plus what the watched output
+// calls for (ResetWatcher.Reset). A nil watcher adds nothing.
+func WriteTerminalResetAfter(w io.Writer, watched *ResetWatcher) {
+	_, _ = io.WriteString(w, ScreenModeReset)
+	if watched != nil {
+		_, _ = io.WriteString(w, watched.Reset())
+	}
+	_, _ = io.WriteString(w, InputModeReset)
+}
 
 // WriteTerminalReset writes the full reset — both groups — to w.
 //

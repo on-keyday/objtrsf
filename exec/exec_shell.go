@@ -28,7 +28,11 @@ func (w *CommandExecutionStream) RemoteShell() error {
 	// LIFO order is load-bearing: this fires *before* the term.Restore above,
 	// so the escapes go out while stdout is still flushing in raw mode without
 	// line buffering.
-	defer WriteTerminalReset(os.Stdout)
+	//
+	// The output goes through a ResetWatcher so that reset also takes off the
+	// colours and cursor style the session set, and only those.
+	out := NewResetWatcher(os.Stdout)
+	defer func() { WriteTerminalResetAfter(os.Stdout, out) }()
 
 	// sendSize re-queries the local terminal dimensions and forwards them
 	// over the control frame channel. Used both for the initial size and
@@ -48,7 +52,7 @@ func (w *CommandExecutionStream) RemoteShell() error {
 	stopWinSize := startWindowSizeForwarder(w.sendWindowSize)
 	defer stopWinSize()
 
-	return w.PumpTerminalIO(os.Stdin, os.Stdout)
+	return w.PumpTerminalIO(os.Stdin, out)
 }
 
 // stdinGoneGrace bounds how long the output direction may run on after the
