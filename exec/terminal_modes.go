@@ -63,6 +63,12 @@ import "io"
 // saved with the position, so a DECOM an app left on stays on; with the scroll
 // region back to the full window it addresses the same cells as off, which is
 // what the reset is for.
+//
+// The charsets, the cursor style and the colours are here because the harness
+// server's mode tracker re-emits them on every attach (since the session may
+// have set them long before the ring it replays): an attach puts the session's
+// values on the operator's terminal, and only this takes them off again. A
+// shell left in SO draws its prompt in line-drawing glyphs.
 const ScreenModeReset = "" +
 	"\x1b[?9001l" + // Win32 Input Mode off
 	"\x1b[>4;0m" + // modifyOtherKeys off
@@ -77,6 +83,16 @@ const ScreenModeReset = "" +
 	"\x1b[?6l" + // DECOM: origin mode
 	"\x1b[r" + // DECSTBM: scroll region back to the full window
 	"\x1b8" + // DECRC: cursor back where it was
+	// After DECRC, which restores the charset state DECSC saved: a reset
+	// before it would be undone.
+	"\x1b(B" + // G0 back to ASCII
+	"\x1b)B" + // G1 back to ASCII
+	"\x0f" + // SI: G0 invoked (a session left in SO draws line-drawing glyphs)
+	"\x1b[0 q" + // DECSCUSR: the terminal's own cursor style
+	"\x1b]104\a" + // the whole palette back to the terminal's
+	"\x1b]110\a" + // foreground colour
+	"\x1b]111\a" + // background colour
+	"\x1b]112\a" + // cursor colour
 	"\x1b[0m" // SGR reset
 
 // InputModeReset stops the local terminal from SENDING things, and is written
@@ -125,6 +141,7 @@ const InputModeReset = "" +
 	"\x1b[?1l" + // DECCKM: cursor keys back to normal (not application) encoding
 	"\x1b[?9l" + // X10 mouse reporting
 	"\x1b[?66l" + // DECNKM: numeric keypad
+	"\x1b>" + // DECKPNM: the same, as most terminals spell it
 	"\x1b[?1000l" + // X11 mouse: button press/release
 	"\x1b[?1001l" + // highlight mouse tracking
 	"\x1b[?1002l" + // button-event tracking (motion while pressed)
