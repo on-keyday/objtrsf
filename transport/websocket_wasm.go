@@ -206,9 +206,25 @@ func dialAndSend(
 		return nil
 	})
 
+	// The first socket to open wins, as in the native transport (see the
+	// setIfAbsent call there for why): a later one is closed unused and its
+	// packet goes out on the winner.
 	connsMu.Lock()
-	conns[pkt.To.Addr] = conn
+	existing, taken := conns[pkt.To.Addr]
+	if !taken {
+		conns[pkt.To.Addr] = conn
+	}
 	connsMu.Unlock()
+	if taken {
+		conn.close()
+		if err := existing.send(pkt.Data); err != nil {
+			logger.Error("ws handshake send failed",
+				slog.String("addr", pkt.To.Addr.String()),
+				slog.String("err", err.Error()))
+			rawSess.CannotSend(pkt)
+		}
+		return
+	}
 
 	if err := conn.send(pkt.Data); err != nil {
 		logger.Error("ws handshake send failed",
