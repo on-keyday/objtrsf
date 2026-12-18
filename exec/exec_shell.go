@@ -15,6 +15,25 @@ import (
 )
 
 func (w *CommandExecutionStream) RemoteShell() error {
+	return w.RemoteShellWith(ShellOptions{})
+}
+
+// ShellOptions changes how RemoteShellWith treats the local terminal. The zero
+// value is RemoteShell.
+type ShellOptions struct {
+	// Output, when set, wraps the writer the session's output reaches
+	// (os.Stdout): a front end that draws the session itself — a terminal
+	// model repainting the screen — instead of passing its bytes on. The
+	// ResetWatcher wraps what Output returns, so it still sees the session's
+	// own bytes. If the returned writer is an io.Closer, it is closed after the
+	// output has ended and before the reset is written, so it can paint its
+	// last frame and put its own screen state back first. Input, raw mode, the
+	// window size and the detach key are not affected.
+	Output func(stdout io.Writer) io.Writer
+}
+
+// RemoteShellWith is RemoteShell with opts.
+func (w *CommandExecutionStream) RemoteShellWith(opts ShellOptions) error {
 	old, err := term.MakeRaw(int(os.Stdin.Fd()))
 	if err != nil {
 		return err
@@ -28,11 +47,8 @@ func (w *CommandExecutionStream) RemoteShell() error {
 	// LIFO order is load-bearing: this fires *before* the term.Restore above,
 	// so the escapes go out while stdout is still flushing in raw mode without
 	// line buffering.
-	//
-	// The output goes through a ResetWatcher so that reset also takes off the
-	// colours and cursor style the session set, and only those.
-	out := NewResetWatcher(os.Stdout)
-	defer func() { WriteTerminalResetAfter(os.Stdout, out) }()
+	out, finish := shellOutput(os.Stdout, opts)
+	defer finish()
 
 	// sendSize re-queries the local terminal dimensions and forwards them
 	// over the control frame channel. Used both for the initial size and
@@ -53,6 +69,25 @@ func (w *CommandExecutionStream) RemoteShell() error {
 	defer stopWinSize()
 
 	return w.PumpTerminalIO(os.Stdin, out)
+}
+
+// shellOutput is the writer a shell's output is copied to, and what to run on
+// the way out. The output goes through a ResetWatcher so that the reset also
+// takes off the colours and cursor style the session set, and only those; with
+// opts.Output the watcher sits in front of it. finish closes opts.Output's
+// writer when it is an io.Closer, then writes the reset to stdout.
+func shellOutput(stdout io.Writer, opts ShellOptions) (out *ResetWatcher, finish func()) {
+	dst := stdout
+	if opts.Output != nil {
+		dst = opts.Output(stdout)
+	}
+	out = NewResetWatcher(dst)
+	return out, func() {
+		if c, ok := dst.(io.Closer); ok && opts.Output != nil {
+			_ = c.Close()
+		}
+		WriteTerminalResetAfter(stdout, out)
+	}
 }
 
 // stdinGoneGrace bounds how long the output direction may run on after the
