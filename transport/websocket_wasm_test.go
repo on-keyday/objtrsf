@@ -18,6 +18,7 @@ import (
 // fakeSocket is one `new WebSocket(url)` the transport made, with the
 // listeners it registered and what it sent.
 type fakeSocket struct {
+	url       string
 	obj       js.Value
 	mu        sync.Mutex
 	listeners map[string][]js.Value
@@ -51,7 +52,7 @@ func installFakeWebSocket(t *testing.T) func() []*fakeSocket {
 	orig := js.Global().Get("WebSocket")
 	var funcs []js.Func
 	ctor := js.FuncOf(func(this js.Value, args []js.Value) any {
-		s := &fakeSocket{obj: this, listeners: map[string][]js.Value{}}
+		s := &fakeSocket{url: args[0].String(), obj: this, listeners: map[string][]js.Value{}}
 		this.Set("readyState", 0)
 		add := js.FuncOf(func(_ js.Value, a []js.Value) any {
 			s.mu.Lock()
@@ -156,5 +157,50 @@ func TestWasmWebSocketFirstSocketToOpenWins(t *testing.T) {
 	}
 	if len(s2) != 0 {
 		t.Errorf("second socket sent %q, want nothing", s2)
+	}
+}
+
+// A named address is dialed at the URL registered for it, host name and all;
+// one with no entry is not dialed (its key would be read as an IP address).
+func TestWasmWebSocketDialsNamedTarget(t *testing.T) {
+	sockets := installFakeWebSocket(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rawSess := objproto.NewEndpoint(logger, objproto.EndpointModeClient)
+	sendTo := make(chan *objproto.PacketData)
+	targets := NewWebSocketTargets()
+	if err := WebSocketEndpointEx(rawSess, nil, WebSocketConfig{Logger: logger, Path: "/ws", Mode: objproto.EndpointModeClient, Targets: targets}, sendTo); err != nil {
+		t.Fatal(err)
+	}
+	dial := func(transport string, addr netip.AddrPort) {
+		sendTo <- &objproto.PacketData{To: objproto.ConnectionID{Transport: transport, Addr: addr}, Kind: packet.PacketKind_Handshake, Data: []byte("hs")}
+	}
+	target, err := ParseWebSocketTarget("wss://harness.example/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := targets.Register(target)
+
+	dial("ws", addr) // registered, but as wss
+	dial("wss", objproto.NamedAddrPort([8]byte{1}))
+	dial("wss", addr)
+	waitFor(t, "the dial", func() bool { return len(sockets()) > 0 })
+	time.Sleep(50 * time.Millisecond) // room for a dial that should not happen
+	got := sockets()
+	if len(got) != 1 || got[0].url != "wss://harness.example/ws" {
+		urls := []string{}
+		for _, s := range got {
+			urls = append(urls, s.url)
+		}
+		t.Fatalf("dialed %q, want only wss://harness.example/ws", urls)
+	}
+	got[0].fire("open")
+	waitFor(t, "the handshake", func() bool { s, _ := got[0].state(); return len(s) == 1 })
+
+	// The page drops a dead socket by the same address (CloseUnderlayAt).
+	if !CloseUnderlayAt(rawSess, addr, logger) {
+		t.Error("CloseUnderlayAt found no socket at the named address")
+	}
+	if _, closed := got[0].state(); !closed {
+		t.Error("the socket was not closed")
 	}
 }

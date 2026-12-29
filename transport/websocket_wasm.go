@@ -139,6 +139,23 @@ func dialAndSend(
 		scheme = "wss"
 	}
 	url := fmt.Sprintf("%s://%s%s", scheme, pkt.To.Addr.String(), cfg.Path)
+	if key, named := objproto.NamedFromAddrPort(pkt.To.Addr); named {
+		// As in the native loop: a named address stands for a URL the leg was
+		// given. Here it is also the only way to dial a host name at all: the
+		// browser resolves it, and Go cannot.
+		var t WebSocketTarget
+		ok := false
+		if cfg.Targets != nil {
+			t, ok = cfg.Targets.Lookup(key)
+		}
+		if !ok || t.Transport() != pkt.To.Transport {
+			logger.Error("no dial target for a named address",
+				slog.String("to", pkt.To.String()), slog.Bool("registered", ok))
+			rawSess.CannotSend(pkt)
+			return
+		}
+		url = t.String()
+	}
 
 	ws := js.Global().Get("WebSocket").New(url)
 	ws.Set("binaryType", "arraybuffer")
