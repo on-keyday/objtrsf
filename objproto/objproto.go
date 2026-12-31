@@ -599,13 +599,21 @@ func (s *endpoint) GetSenderChannel() <-chan *PacketData {
 }
 
 func (s *endpoint) sendPacket(cid ConnectionID, kind packet.PacketKind, data []byte) {
-	// Once closed nothing drains the queue, and a sender would wait for good.
-	select {
-	case s.pktQueue <- &PacketData{
+	pkt := &PacketData{
 		To:   cid,
 		Kind: kind,
 		Data: data,
-	}:
+	}
+	// With room in the queue, as nearly always, this is much cheaper than the
+	// select below.
+	select {
+	case s.pktQueue <- pkt:
+		return
+	default:
+	}
+	// Once closed nothing drains the queue, and a sender would wait for good.
+	select {
+	case s.pktQueue <- pkt:
 	case <-s.closed:
 	}
 }

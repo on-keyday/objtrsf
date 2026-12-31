@@ -103,17 +103,21 @@ func attachUDP(sess objproto.RawEndpoint, logger *slog.Logger, bind netip.AddrPo
 	u.loops.Go(func() {
 		for {
 			var pkt *objproto.PacketData
+			ok := true
 			select {
-			case <-sess.Done():
-				return
-			case p, ok := <-sendTo:
-				if !ok {
+			case pkt, ok = <-sendTo: // while packets wait, cheaper than the select below
+			default:
+				select {
+				case <-sess.Done():
 					return
+				case pkt, ok = <-sendTo:
 				}
-				pkt = p
+			}
+			if !ok {
+				return
 			}
 			select {
-			case <-sess.Done(): // both were ready, and the queue was drawn
+			case <-sess.Done(): // closed, with packets still queued
 				return
 			default:
 			}
