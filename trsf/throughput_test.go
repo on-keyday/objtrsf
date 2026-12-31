@@ -211,8 +211,8 @@ func udpPair(tb testing.TB) (trsf.Transport, trsf.Transport) {
 	log := slog.New(slog.DiscardHandler)
 
 	sinkPort := freeUDPPorts(tb, 1)[0]
+	sinkEP := udpEndpoint(tb, sinkPort, log) // first: the source's port 0 could be given this one
 	sourceEP := udpEndpoint(tb, 0, log)
-	sinkEP := udpEndpoint(tb, sinkPort, log)
 
 	sourceConn, sinkConn := udpConnPair(tb, ctx, sourceEP, sinkEP, sinkPort)
 	return trsfOver(ctx, false, sourceConn, log), trsfOver(ctx, true, sinkConn, log)

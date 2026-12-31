@@ -20,6 +20,8 @@ import (
 func TestPeakGoroutines(t *testing.T) {
 	const limit = 100
 
+	// Endpoints of the tests before this one live on, so what counts is the rise.
+	before := int64(runtime.NumGoroutine())
 	ctx := t.Context()
 	source, sink := udpPair(t)
 	send, recv := connectedStream(t, ctx, source, sink)
@@ -35,7 +37,7 @@ func TestPeakGoroutines(t *testing.T) {
 				return
 			default:
 			}
-			if n := int64(runtime.NumGoroutine()); n > peak.Load() {
+			if n := int64(runtime.NumGoroutine()) - before; n > peak.Load() {
 				peak.Store(n)
 			}
 			time.Sleep(200 * time.Microsecond)
