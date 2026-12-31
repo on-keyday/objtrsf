@@ -605,6 +605,7 @@ func (s *Streams) handlePacket(recvData *objproto.Message) {
 			s.scheduleRecvStreamRemoval(rs)
 		}
 	} else if ack := pkt.StreamAck(); ack != nil {
+		s.pt.InsertSeen(uint64(recvData.PacketNumber))
 		ranges, ackDelay, err := ParseTransferACK(ack)
 		if err != nil {
 			s.logger.Error("failed to parse transfer ack", "error", err)
@@ -843,15 +844,16 @@ func (s *Streams) run(ctx context.Context) {
 		ackRanges, ackHeld := s.pt.GenerateACK()
 		var ack []byte
 		if len(ackRanges) > 0 {
-			ackPkt, err := TransferACK(ackRanges, ackHeld)
+			acks, err := encodeACKs(ackRanges, ackHeld)
 			if err != nil {
-				s.logger.Error("failed to create transfer ack", "error", err)
-			} else {
-				encodedAck, err := ackPkt.Append([]byte{byte(wire.ApplicationPayloadKind_StreamAck)})
-				if err != nil {
-					s.logger.Error("failed to encode transfer ack", "error", err)
+				s.logger.Error("failed to encode transfer ack", "error", err)
+			}
+			// The last goes with whatever this pass sends.
+			for i, encoded := range acks {
+				if i == len(acks)-1 {
+					ack = encoded
 				} else {
-					ack = encodedAck
+					s.send.Push(&SendAction{base: s, ACK: encoded})
 				}
 			}
 		}

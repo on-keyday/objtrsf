@@ -129,10 +129,44 @@ func TransferACK(ranges []Range, ackDelay time.Duration) (*wire.StreamACKPacket,
 	if !ok {
 		return nil, errors.New("invalid ack delay")
 	}
+	count, ok := wire.EncodeVarint(uint64(len(wire_ranges)))
+	if !ok {
+		return nil, errors.New("invalid range count")
+	}
 	return &wire.StreamACKPacket{
 		LargestAck: endWire,
 		AckDelay:   delayWire,
 		FirstDelta: firstDeltaWire,
+		Len:        count,
 		Ranges:     wire_ranges,
 	}, nil
+}
+
+// maxACKRanges bounds one ACK packet: at 16 bytes a range, the most two varints
+// take, this many fit the smallest MTU.
+const maxACKRanges = 64
+
+// encodeACKs turns ranges, lowest first, into the ACK packets that carry them,
+// in the order to send them. One is enough unless exactly one number is missing
+// between two ranges, which the offset (gap minus two) cannot say, or there are
+// more than maxACKRanges.
+func encodeACKs(ranges []Range, ackDelay time.Duration) ([][]byte, error) {
+	var out [][]byte
+	from := 0
+	for i := 1; i <= len(ranges); i++ {
+		if i < len(ranges) && i-from < maxACKRanges && ranges[i].Begin-ranges[i-1].End >= 2 {
+			continue
+		}
+		pkt, err := TransferACK(ranges[from:i], ackDelay)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := pkt.Append([]byte{byte(wire.ApplicationPayloadKind_StreamAck)})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, encoded)
+		from = i
+	}
+	return out, nil
 }
