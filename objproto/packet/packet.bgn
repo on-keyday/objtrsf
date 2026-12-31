@@ -43,6 +43,7 @@ enum PacketKind:
     handshake_ack = 0x89
     application = 0x33
     probe = 0x67 # for broadcast
+    path_check = 0xa6 # PathCheck, always with connection id 0
 
 enum ControlKind:
     :u8
@@ -56,6 +57,21 @@ format Handshake:
     len :u16
     key_share :[len]u8 # MUST BE ephemeral
 
+
+enum PathCheckKind:
+    :u8
+    request = 0x1c
+    response = 0xe3
+
+# "Does a packet of mine reach you, and from what address does it arrive?"
+# It belongs to the endpoint that receives it and to no connection. An endpoint
+# answers a request only for a token it was told to expect.
+format PathCheck:
+    kind :PathCheckKind
+    seq :u8                   # the asker's count of requests to this address; the response repeats it
+    token :[16]u8
+    observed_ip :IPAddress    # response: the address the request came from
+    observed_port :u16        # request: zeros of the same length, so that both have one size
 
 format PacketHeader:
     key_phase :u1

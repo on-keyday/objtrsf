@@ -454,6 +454,14 @@ type endpoint struct {
 
 	proxyLock     sync.Mutex
 	proxySettings map[ConnectionID]*proxySetting
+
+	pathCheckLock sync.Mutex
+	pathChecks    map[PathToken]*pathCheckState
+
+	connFilter atomic.Pointer[func(ConnectionID) bool]
+
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func NewEndpoint(logger *slog.Logger, mode EndpointMode) RawEndpoint {
@@ -469,6 +477,8 @@ func NewEndpoint(logger *slog.Logger, mode EndpointMode) RawEndpoint {
 		logger:            logger,
 		mode:              mode,
 		proxySettings:     make(map[ConnectionID]*proxySetting),
+		pathChecks:        make(map[PathToken]*pathCheckState),
+		closed:            make(chan struct{}),
 	}
 }
 
@@ -551,6 +561,9 @@ func (s *endpoint) mayCloseProxy(pkt *PacketData) bool {
 }
 
 func (s *endpoint) closeCannotSend(pkt *PacketData) {
+	if pkt.Kind == packet.PacketKind_PathCheck {
+		return // belongs to no connection, and an address that cannot be reached is an answer
+	}
 	if s.mayCloseProxy(pkt) {
 		s.logger.Info("proxy connection closed due to cannot send", "cid", pkt.To.String())
 		return
@@ -586,10 +599,14 @@ func (s *endpoint) GetSenderChannel() <-chan *PacketData {
 }
 
 func (s *endpoint) sendPacket(cid ConnectionID, kind packet.PacketKind, data []byte) {
-	s.pktQueue <- &PacketData{
+	// Once closed nothing drains the queue, and a sender would wait for good.
+	select {
+	case s.pktQueue <- &PacketData{
 		To:   cid,
 		Kind: kind,
 		Data: data,
+	}:
+	case <-s.closed:
 	}
 }
 
@@ -685,6 +702,9 @@ func (s *endpoint) sendRehandshakeForProxy(a *activeConnection, priv []byte, hs 
 	// deleting from active connections temporary
 	s.endpointLock.Lock()
 	defer s.endpointLock.Unlock()
+	if s.isClosed() {
+		return nil, ErrEndpointClosed
+	}
 	if c, exists := s.activeConnections[a.cid]; !exists || c != a {
 		return nil, fmt.Errorf("active connection not found for rehandshake: %v", a.cid)
 	}
@@ -698,6 +718,9 @@ func (s *endpoint) SendHandshake(cid ConnectionID, priv []byte, hs *Handshake) (
 	}
 	s.endpointLock.Lock()
 	defer s.endpointLock.Unlock()
+	if s.isClosed() {
+		return nil, ErrEndpointClosed
+	}
 	cid.Addr = unmapAddrPort(cid.Addr)
 	if _, exists := s.activeConnections[cid]; exists {
 		return nil, fmt.Errorf("connection already exists for %v", cid)
@@ -929,7 +952,10 @@ func (s *endpoint) addActiveConnection(cid ConnectionID, selfSecret []byte, peer
 	if hsDone != nil {
 		hsDone <- active
 	} else {
-		s.newActiveSess <- active
+		select {
+		case s.newActiveSess <- active:
+		case <-s.closed: // Close waits for the lock held here, and ends active
+		}
 	}
 	s.logger.Info("new active connection added", "cid", cid.String())
 	return nil
@@ -1025,6 +1051,11 @@ func (s *endpoint) receiveHandshake(cid ConnectionID, hs *packet.Handshake, orig
 		s.logger.Debug("replayed handshake ack for a retransmitted hello", "cid", cid.String())
 		return nil
 	}
+	// Below the duplicate check: a connection that exists goes on being answered
+	// after what let it in has expired.
+	if !s.acceptsNewConnection(cid) {
+		return fmt.Errorf("no connection is expected from %v", cid)
+	}
 	// Parsing the peer's share is what validates its length and that the point
 	// is on the curve. Not free -- on P521 it allocates -- but far cheaper than
 	// generating a key, and it used to run after one.
@@ -1051,6 +1082,9 @@ func (s *endpoint) receiveHandshake(cid ConnectionID, hs *packet.Handshake, orig
 	clear(priv)
 	s.endpointLock.Lock()
 	defer s.endpointLock.Unlock()
+	if s.isClosed() {
+		return ErrEndpointClosed
+	}
 	// Re-checked under the write lock. The cheap check above releases the read
 	// lock before the key exchange, so two handshakes for one new cid can both
 	// reach here; check-and-insert has to stay one atomic section, as it was
@@ -1092,6 +1126,9 @@ func integrityInfo(cid ConnectionID, hs *packet.Handshake) []byte {
 func (s *endpoint) receiveHandshakeAck(cid ConnectionID, hs *packet.Handshake, originalData []byte) (err error) {
 	s.endpointLock.Lock()
 	defer s.endpointLock.Unlock()
+	if s.isClosed() {
+		return ErrEndpointClosed
+	}
 	sentProbes, exists := s.sentHandshake[cid]
 	if !exists {
 		s.logger.Warn("no sent probe for handshake ack", "cid", cid.String())
@@ -1272,6 +1309,11 @@ func (s *endpoint) receive(transport string, from netip.AddrPort, data []byte) e
 	// so handshake transcripts stay byte-identical on both ends.
 	kind := headerKind(&pkt.Header)
 	cid := NewConnectionID(transport, from, headerConnID(&pkt.Header))
+	if kind == packet.PacketKind_PathCheck {
+		// Before the forwarding table: a check asks about this endpoint, never
+		// about one behind it.
+		return s.receivePathCheck(cid, pkt.Data)
+	}
 	s.proxyLock.Lock()
 	proxyTo, exists := s.proxySettings[cid]
 	if exists {

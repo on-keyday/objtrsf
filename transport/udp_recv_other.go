@@ -3,6 +3,7 @@
 package transport
 
 import (
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -23,6 +24,9 @@ func readLoop(udpConn *net.UDPConn, sess objproto.RawEndpoint, logger *slog.Logg
 	buf := make([]byte, 65535)
 	for {
 		n, from, err := udpConn.ReadFromUDP(buf)
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
 			logger.Error("failed to read udp packet", slog.String("error", err.Error()))
 			continue

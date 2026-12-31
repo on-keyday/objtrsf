@@ -1,11 +1,14 @@
 package transport
 
 import (
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/on-keyday/objtrsf/objproto"
+	"github.com/on-keyday/objtrsf/objproto/packet"
 )
 
 // udpReadBufferBytes is what the receive buffer is asked for, against a kernel
@@ -41,8 +44,48 @@ func UDPEndpoint(logger *slog.Logger, bind netip.AddrPort, mode objproto.Endpoin
 	return UDPEndpointEx(sess, logger, bind, sess.GetSenderChannel())
 }
 
+// UDPSocket is an endpoint over one UDP socket that can be closed, for a socket
+// that is opened for a purpose and not for the life of the process.
+type UDPSocket struct {
+	objproto.Endpoint
+	raw   objproto.RawEndpoint
+	conn  *net.UDPConn
+	loops sync.WaitGroup
+}
+
+// OpenUDPSocket is UDPEndpoint for a socket that will be closed.
+func OpenUDPSocket(logger *slog.Logger, bind netip.AddrPort, mode objproto.EndpointMode) (*UDPSocket, error) {
+	sess := objproto.NewEndpoint(logger, mode)
+	return attachUDP(sess, logger, bind, sess.GetSenderChannel())
+}
+
+// LocalPort is the port the socket is bound to, which bind may have left to the
+// OS.
+func (u *UDPSocket) LocalPort() uint16 {
+	return uint16(u.conn.LocalAddr().(*net.UDPAddr).Port)
+}
+
+// Close ends every connection on the socket, closes it, and returns once
+// nothing reads or writes it any more. What is still queued is not sent.
+func (u *UDPSocket) Close() error {
+	_ = u.raw.Close()
+	err := u.conn.Close()
+	u.loops.Wait()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
 // UDPEndpointEx attaches a UDP socket bound at bind (see UDPEndpoint) to sess.
 func UDPEndpointEx(sess objproto.RawEndpoint, logger *slog.Logger, bind netip.AddrPort, sendTo <-chan *objproto.PacketData) (objproto.Endpoint, error) {
+	if _, err := attachUDP(sess, logger, bind, sendTo); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+func attachUDP(sess objproto.RawEndpoint, logger *slog.Logger, bind netip.AddrPort, sendTo <-chan *objproto.PacketData) (*UDPSocket, error) {
 	udpConn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(bind))
 	if err != nil {
 		logger.Error("failed to listen on udp", slog.String("bind", bind.String()), slog.String("error", err.Error()))
@@ -56,8 +99,24 @@ func UDPEndpointEx(sess objproto.RawEndpoint, logger *slog.Logger, bind netip.Ad
 			slog.Int("wanted", udpReadBufferBytes), slog.String("error", err.Error()))
 	}
 
-	go func() {
-		for pkt := range sendTo {
+	u := &UDPSocket{Endpoint: sess, raw: sess, conn: udpConn}
+	u.loops.Go(func() {
+		for {
+			var pkt *objproto.PacketData
+			select {
+			case <-sess.Done():
+				return
+			case p, ok := <-sendTo:
+				if !ok {
+					return
+				}
+				pkt = p
+			}
+			select {
+			case <-sess.Done(): // both were ready, and the queue was drawn
+				return
+			default:
+			}
 			if pkt.To.Transport != "udp" {
 				logger.Error("unsupported transport for udp session", slog.String("transport", pkt.To.Transport))
 				continue
@@ -66,6 +125,9 @@ func UDPEndpointEx(sess objproto.RawEndpoint, logger *slog.Logger, bind netip.Ad
 				IP:   pkt.To.Addr.Addr().AsSlice(),
 				Port: int(pkt.To.Addr.Port()),
 			})
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			if err != nil {
 				if isMessageTooBig(err) {
 					// Dropped, and NOT reported upward: this must not reach
@@ -90,12 +152,17 @@ func UDPEndpointEx(sess objproto.RawEndpoint, logger *slog.Logger, bind netip.Ad
 					logger.Debug("udp packet size too large, cannot send", slog.String("to", pkt.To.String()), slog.Int("size", len(pkt.Data)))
 					continue
 				}
+				if pkt.Kind == packet.PacketKind_PathCheck {
+					// Sent to find out whether the address can be reached.
+					logger.Debug("path check not sent", slog.String("to", pkt.To.String()), slog.String("error", err.Error()))
+					continue
+				}
 				logger.Error("failed to send udp packet", slog.String("to", pkt.To.String()), slog.String("error", err.Error()))
 				sess.CannotSend(pkt)
 			}
 		}
-	}()
+	})
 
-	go readLoop(udpConn, sess, logger)
-	return sess, nil
+	u.loops.Go(func() { readLoop(udpConn, sess, logger) })
+	return u, nil
 }

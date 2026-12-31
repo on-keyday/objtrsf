@@ -61,10 +61,11 @@ func (c *ChanWithTimeout[T]) WaitWithTimeout(ctx context.Context, timeout time.D
 // Endpoint is the process-scoped container that owns every Connection this
 // host has with its peers, plus the bookkeeping (handshake table, probe
 // table, proxy table) that lives across individual connections. There is
-// intentionally no Close on this interface: an Endpoint's lifetime is meant
-// to match the owning process, with the underlying transport sockets held
-// open until exit. To tear down a single peer relationship, call Close on
-// the corresponding Connection — not on the Endpoint.
+// intentionally no Close on this interface: an Endpoint's lifetime normally
+// matches the owning process, with the underlying transport sockets held open
+// until exit. To tear down a single peer relationship, call Close on the
+// corresponding Connection — not on the Endpoint. The one endpoint that can be
+// closed is the one transport.UDPSocket returns, which owns its socket.
 //
 // Naming note: in common networking vocabulary "Session" usually means the
 // per-peer logical unit, but this package previously used Session for the
@@ -87,11 +88,27 @@ type Endpoint interface {
 	EndpointMode() EndpointMode
 	SetProxy(owned, allocate ConnectionID) error
 	DeleteProxy(peer ConnectionID) error
+	// Path checks and the connection filter: see path_check.go.
+	ExpectPathChecks(token PathToken, cfg PathCheckConfig)
+	ForgetPathChecks(token PathToken)
+	SendPathCheck(addr netip.AddrPort, token PathToken) error
+	PathChecked(addr netip.AddrPort) bool
+	SetNewConnectionFilter(accept func(cid ConnectionID) bool)
+	// Done is closed when the endpoint is. Most never are.
+	Done() <-chan struct{}
 }
 
+// AutoGarbageCollect drops what has been silent for too long, every interval,
+// until s is closed.
 func AutoGarbageCollect(s Endpoint, interval time.Duration, handshakeTimeout, connectionTimeout, proxyTimeout time.Duration) {
 	ticker := time.NewTicker(interval)
-	for range ticker.C {
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.Done():
+			return
+		case <-ticker.C:
+		}
 		now := time.Now()
 		s.DeleteHandshakeBefore(now.Add(-handshakeTimeout))
 		s.DeleteInactiveConnectionsBefore(now.Add(-connectionTimeout))
@@ -108,7 +125,13 @@ const DefaultKeyUpdateInterval = 10 * time.Minute
 // key for the whole life of the connection.
 func AutoKeyUpdate(s Endpoint, interval, maxKeyAge time.Duration) {
 	ticker := time.NewTicker(interval)
-	for range ticker.C {
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.Done():
+			return
+		case <-ticker.C:
+		}
 		for _, conn := range s.ListActiveConnections() {
 			if time.Since(conn.KeyPhaseAt()) < maxKeyAge {
 				continue
@@ -149,6 +172,9 @@ type RawEndpoint interface {
 	GetSenderChannel() <-chan *PacketData
 	Receive(transport string, from netip.AddrPort, data []byte) error
 	CannotSend(*PacketData)
+	// Close ends the endpoint's own state. It is for the transport, which has a
+	// socket to close with it; nothing tells a transport that did not ask.
+	Close() error
 }
 
 type PacketNumber = uint64

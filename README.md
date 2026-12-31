@@ -11,7 +11,9 @@ A reusable, self-contained transport stack, originally developed for
   `transport/` endpoint. It is best-effort, **not** reliable — there is no
   retransmission or loss recovery here. The handshake is an anonymous ECDH
   exchange; **authentication is delegated to the application layer** (the wire
-  intentionally carries no peer auth).
+  intentionally carries no peer auth). Over UDP it also has path checks: small
+  packets outside any connection, by which two endpoints behind NATs find out
+  whether and at which address they reach each other.
 - `trsf/` — QUIC-like **reliable** multiplexed transport layered over objproto;
   this is where reliable delivery lives: streams, retransmission/ack handling,
   congestion control, flow control, MTU probing.
