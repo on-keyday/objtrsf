@@ -739,6 +739,7 @@ func (s *Streams) run(ctx context.Context) {
 	wake := time.NewTimer(time.Hour)
 	wake.Stop()
 	defer wake.Stop()
+	afterDatagram := false // the previous send pass went to a datagram
 	for {
 		s.loopIter.Add(1)
 		// Revive congestion-blocked streams now that cwnd has reopened. These
@@ -858,9 +859,20 @@ func (s *Streams) run(ctx context.Context) {
 		// iteration cannot strand a stream/window/cancel that the branches below
 		// would have had to re-push. It also sits before the congestion gate,
 		// because the uncontrolled mode is defined by not being subject to it.
-		// The queue is shallow, so this cannot starve stream data for long, and
-		// a tunnel's payload is the latency-sensitive one.
-		if s.trySendDatagram(ack) {
+		//
+		// One pass sends one packet, so a datagram and the work below take turns
+		// when both wait: a sender that keeps the queue filled would otherwise
+		// hold back every stream.
+		yield := afterDatagram && s.otherSendWork(now)
+		afterDatagram = !yield && s.trySendDatagram(ack)
+		// The wake that brought us here is spent, whichever queue it was for.
+		// What is still queued needs another, or it waits for the next unrelated
+		// event: a burst of datagrams used to stay in the queue that way, and a
+		// stream whose wake a datagram had taken.
+		if len(s.datagramSend) > 0 || (afterDatagram && s.otherSendWork(now)) {
+			s.datagramTrigger.Notify()
+		}
+		if afterDatagram {
 			continue
 		}
 		updateWindowStream := s.updateWindow.Pop()
@@ -1234,6 +1246,16 @@ func (s *Streams) IsDatagramKind(kind uint8) bool {
 	}
 	fn := s.isDatagramKind.Load()
 	return fn != nil && (*fn)(kind)
+}
+
+// otherSendWork reports whether a send pass has something to do besides a
+// datagram: a stream, a window update, a cancel, or an MTU probe that is due.
+func (s *Streams) otherSendWork(now time.Time) bool {
+	if s.sendTrigger.Len() > 0 || s.updateWindow.Len() > 0 || s.cancelTrigger.Len() > 0 {
+		return true
+	}
+	due, ok := s.mtu.NextDeadline(now)
+	return ok && !due.After(now)
 }
 
 // trySendDatagram drains at most one queued datagram and reports whether it

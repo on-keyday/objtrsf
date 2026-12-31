@@ -338,3 +338,71 @@ func TestDatagramWithAnUnregisteredKindIsRefused(t *testing.T) {
 		t.Errorf("SendDatagram with the registered kind returned %v", err)
 	}
 }
+
+// queueWithoutWaking puts n datagrams on the send queue and wakes nothing: what a
+// burst leaves there once its one wake has been spent.
+func queueWithoutWaking(s *Streams, n int) {
+	for range n {
+		s.datagramSend <- pendingDatagram{payload: dgram("burst"), exempt: true}
+	}
+}
+
+// One wake must empty the queue. Each pass sends one datagram, and when a pass
+// did not ask for the next, the rest of a burst stayed until something unrelated
+// woke the loop, and later sends were refused by a queue that was full of it.
+func TestOneWakeSendsEveryQueuedDatagram(t *testing.T) {
+	s := newLiveStreams(t)
+	const n = 32
+	queueWithoutWaking(s, n)
+	s.datagramTrigger.Notify()
+	// Timers wake the loop too, but no more than a few times in this long.
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if len(s.datagramSend) == 0 {
+			return
+		}
+	}
+	t.Fatalf("%d of %d datagrams still queued after one wake", len(s.datagramSend), n)
+}
+
+// A stream that waits beside datagrams gets every other packet: behind a full
+// queue it must not wait for the queue to empty, and behind a single datagram,
+// which takes the wake meant for the stream, it must not wait for a timer.
+func TestStreamTakesTurnsWithDatagrams(t *testing.T) {
+	for _, n := range []int{1, 32} {
+		s := newLiveStreams(t)
+		// The first MTU probe is due at once, and its timer would wake the loop
+		// for the stream. With it out, no timer is near.
+		start, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		if s.Recv(start) == nil {
+			t.Fatal("no first MTU probe")
+		}
+		queueWithoutWaking(s, n)
+		if err := s.CreateSendStream().AppendData(false, []byte("stream")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		before := 0
+		for {
+			action := s.Recv(ctx)
+			if action == nil {
+				t.Fatalf("%d queued: no stream packet, after %d datagrams", n, before)
+			}
+			if len(action.Data) == 0 {
+				continue
+			}
+			if action.Data[0] == testDatagramKind {
+				before++
+				continue
+			}
+			// A probe is a stream packet of the size probed.
+			if wire.ApplicationPayloadKind(action.Data[0]) == wire.ApplicationPayloadKind_StreamData && len(action.Data) < 100 {
+				break
+			}
+		}
+		if before > 3 {
+			t.Errorf("%d queued: the stream's packet came after %d datagrams", n, before)
+		}
+	}
+}
